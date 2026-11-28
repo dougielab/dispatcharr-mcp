@@ -1,0 +1,45 @@
+name: Copy image to dougielab (one-off)
+
+# One-off for the 2026-11-28 move to the dougielab org: copies every tag of
+# ghcr.io/crunchingcode/dispatcharr-mcp to ghcr.io/dougielab/dispatcharr-mcp
+# with this repo's GITHUB_TOKEN, so the package belongs to this repo and
+# docker-publish.yml can push to it. --preserve-digests fails instead of
+# changing any digest. Delete this file once it has run.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Copy every tag
+        env:
+          DEST_USER: ${{ github.actor }}
+          DEST_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          img=dispatcharr-mcp
+          tags=$(skopeo list-tags "docker://ghcr.io/crunchingcode/$img" | jq -r '.Tags[]')
+          echo "$img: $(echo "$tags" | wc -l) tags"
+          failed=0
+          for tag in $tags; do
+            ok=0
+            for attempt in 1 2 3; do
+              if skopeo copy --all --preserve-digests --retry-times 3 \
+                   --dest-creds "$DEST_USER:$DEST_TOKEN" \
+                   "docker://ghcr.io/crunchingcode/$img:$tag" "docker://ghcr.io/dougielab/$img:$tag" >/dev/null; then
+                ok=1; break
+              fi
+              sleep $((attempt * 5))
+            done
+            if [ "$ok" = 1 ]; then echo "  copied $tag"; else echo "::error::$img:$tag failed"; failed=1; fi
+          done
+          exit $failed
