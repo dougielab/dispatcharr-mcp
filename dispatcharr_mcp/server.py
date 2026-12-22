@@ -138,13 +138,29 @@ def _clean(params: dict) -> dict:
 async def list_channels(
     search: str | None = None,
     channel_group: str | None = None,
+    channel_group_id: list[int] | None = None,
+    auto_created: bool | None = None,
+    ordering: str | None = None,
     page: int | None = None,
     page_size: int | None = None,
 ) -> dict:
     """List channels with optional filtering.
 
-    Returns a paginated list of channels. Use `search` to filter by name,
-    `channel_group` to filter by group name, and `page`/`page_size` for pagination.
+    Returns a paginated list of channels. Filters combine:
+
+    - `search` — name or group name contains the text.
+    - `channel_group` — comma-separated exact group names.
+    - `channel_group_id` — group ids (from `list_channel_groups`). Both group
+      filters use the effective group, so a channel moved by an override is
+      found under its override group.
+    - `auto_created` — true for channels made by M3U auto channel sync,
+      false for ones made by hand. Dispatcharr 0.34 and older ignore this and
+      `channel_group_id` and return every channel.
+    - `ordering` — ``channel_number`` (the default is ``-channel_number``),
+      ``name``, ``channel_group__name``, ``epg_data__name`` or, from 0.35,
+      ``group_order`` (the saved group order from `reorder_channel_groups`,
+      unranked groups A to Z, then channel number). Prefix ``-`` to reverse.
+    - `page` / `page_size` — pagination.
     """
     return await _client().get(
         "/api/channels/channels/",
@@ -152,6 +168,13 @@ async def list_channels(
             {
                 "search": search,
                 "channel_group": channel_group,
+                # The API takes a comma-separated list (style=form, explode=false).
+                "channel_group_id": (
+                    ",".join(str(i) for i in channel_group_id) if channel_group_id else None
+                ),
+                # httpx sends a bool as "true"/"false", which the filter accepts.
+                "auto_created": auto_created,
+                "ordering": ordering,
                 "page": page,
                 "page_size": page_size,
             }
@@ -262,6 +285,7 @@ async def list_channel_groups(
     has_channels: bool = False,
     m3u_account_id: int | None = None,
     include_m3u_accounts: bool = False,
+    sort_by: str = "name",
     limit: int = _GROUP_LIMIT,
 ) -> dict:
     """List channel groups, filtered and trimmed.
@@ -277,9 +301,14 @@ async def list_channel_groups(
     - Each group's ``m3u_accounts`` list (per-account sync settings, custom
       properties, last-seen times) is left out unless `include_m3u_accounts`
       is true; ``m3u_account_count`` and ``channel_count`` are always kept.
-    - Matches are sorted by name and capped at `limit` (default 200). The
-      result is ``{"data": [...], "total": <matches>, "truncated": <bool>}``;
-      when truncated, filter rather than raising `limit` a long way.
+    - `sort_by` is ``name`` (default, A to Z) or ``rank``: the order Xtream
+      Codes clients list live categories in. Ranked groups come first by
+      ``sort_order`` (saved with `reorder_channel_groups`), then the rest by
+      ``min_channel_number`` (lowest visible channel number), then by name.
+      Both fields are new in Dispatcharr 0.35 and null when unset.
+    - Matches are capped at `limit` (default 200). The result is
+      ``{"data": [...], "total": <matches>, "truncated": <bool>}``; when
+      truncated, filter rather than raising `limit` a long way.
     """
     groups = await _client().get("/api/channels/groups/")
     if search:
@@ -294,7 +323,12 @@ async def list_channel_groups(
             g for g in groups
             if any(a.get("m3u_accounts") == m3u_account_id for a in g.get("m3u_accounts") or [])
         ]
-    groups.sort(key=lambda g: (g.get("name") or "").casefold())
+    if sort_by == "rank":
+        groups.sort(key=_group_rank_key)
+    elif sort_by == "name":
+        groups.sort(key=lambda g: (g.get("name") or "").casefold())
+    else:
+        raise ValueError(f"sort_by must be 'name' or 'rank', not {sort_by!r}")
     limit = max(1, limit)
     return {
         "data": [
@@ -304,6 +338,41 @@ async def list_channel_groups(
         "total": len(groups),
         "truncated": len(groups) > limit,
     }
+
+
+def _group_rank_key(g: dict) -> tuple:
+    """Sort key matching the XC live category order (Dispatcharr 0.35).
+
+    Nulls sort last at each level: ranked groups by ``sort_order``, then
+    unranked ones by ``min_channel_number``, then by name.
+    """
+    rank, low = g.get("sort_order"), g.get("min_channel_number")
+    return (
+        rank is None, rank if rank is not None else 0,
+        low is None, float(low) if low is not None else 0.0,
+        (g.get("name") or "").casefold(),
+    )
+
+
+@mcp.tool()
+async def reorder_channel_groups(group_ids: list[int]) -> dict:
+    """Save the channel group order (Dispatcharr 0.35+, admin only).
+
+    This replaces the whole order: `group_ids` lists groups first to last,
+    and any group left out loses its saved position. An empty list clears
+    every position. To move one group, read the current order with
+    `list_channel_groups(sort_by="rank")`, keep the ranked groups' ids in
+    order, and insert or move the one you want.
+
+    The order sets the live category order in Xtream Codes clients and the
+    ``group_order`` sort of `list_channels`. It changes no channel numbers.
+    Groups without a position follow the ranked ones by lowest channel
+    number. Unknown or repeated ids reject the whole request and nothing is
+    saved.
+    """
+    await _client().post("/api/channels/groups/reorder/", data={"group_ids": group_ids})
+    # The API answers 204 with no body.
+    return {"status": "ok", "ranked": len(group_ids)}
 
 
 @mcp.tool()
@@ -674,12 +743,22 @@ async def list_epg_data(page: int | None = None, page_size: int | None = None) -
 
 @mcp.tool()
 async def list_epg_programs(
-    page: int | None = None, page_size: int | None = None
+    epg_data_id: int | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict:
-    """List EPG program schedule entries (start/stop times, titles, descriptions)."""
+    """List EPG program schedule entries (start/stop times, titles, descriptions).
+
+    `epg_data_id` (an id from `list_epg_data`, as a channel's ``epg_data``
+    holds) returns only that guide entry's programmes. Always pass it: this
+    endpoint is not paginated, so `page` and `page_size` have no effect and
+    the unfiltered list is every programme in the guide (about 14,500 rows,
+    ~6 MB, on a mid-sized install). Dispatcharr 0.34 and older ignore
+    `epg_data_id` too; use `search_epg_programs` there, which pages.
+    """
     return await _client().get(
         "/api/epg/programs/",
-        params=_clean({"page": page, "page_size": page_size}),
+        params=_clean({"epg_data": epg_data_id, "page": page, "page_size": page_size}),
     )
 
 
@@ -2676,6 +2755,9 @@ async def create_useragent(name: str, user_agent_string: str) -> dict:
     """Create a new user-agent string entry.
 
     `name` is a friendly label; `user_agent_string` is the raw UA header value.
+    From Dispatcharr 0.35, each ``{rand}`` in it becomes 16 random hex
+    characters, fresh for every upstream live-stream connection (for
+    example ``"Player/{rand}"``).
     """
     return await _client().post(
         "/api/core/useragents/",
@@ -3508,6 +3590,25 @@ async def update_setting(setting_id: int, fields: dict) -> dict:
     - ``system_settings.log_redact`` (default true) — mask provider
       credentials in container logs and log files. Turn it off only while
       raw URLs are needed.
+
+    Keys added in Dispatcharr 0.35:
+
+    - ``stream_settings.hdhr_tuner_count`` (0–99, default 0) — the
+      ``TunerCount`` HDHR clients see in ``discover.json``. 0 is Auto (the
+      count from M3U profiles and custom streams). It is reported to clients
+      only and does not limit connections.
+    - ``proxy_settings.advanced_stream_analysis`` (default true) — track
+      PTS/PCR for the speed badge, buffering detection and new-client joins
+      instead of FFmpeg ``speed=``. Applies when a channel next starts.
+    - ``proxy_settings.init_min_buffer_seconds`` (0–120, default 2) — the
+      "Stream Ready Minimum Buffer": stream time needed before the first
+      client is served. Only used with advanced stream analysis on.
+    - ``proxy_settings.init_buffer_max_wait_seconds`` (0–120, default 3) —
+      the "Stream Ready Buffer Wait": how long, after the minimum, startup
+      waits for the full New Client Buffer.
+    - ``proxy_settings.new_client_behind_seconds`` ("New Client Buffer") and
+      ``channel_client_wait_period`` ("Client Connect Grace Period") now
+      default to 6 (was 5). Saved values are kept.
     """
     return await _client().patch(f"/api/core/settings/{setting_id}/", data=fields)
 
@@ -3534,6 +3635,11 @@ async def get_env_settings() -> dict:
 
     Includes ``log_collector_running`` — when false, no log files are
     collected and `list_log_files` will come back empty.
+
+    From Dispatcharr 0.35 it also has ``safe_mode`` and ``safe_mode_effects``.
+    Safe mode (``DISPATCHARR_SAFE_MODE=true`` on the container) disables
+    plugins and automatic M3U/EPG refreshes without changing saved settings.
+    While it is on, plugins do not load and refreshes do not run on schedule.
     """
     return await _client().get("/api/core/settings/env/")
 

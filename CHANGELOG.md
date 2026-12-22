@@ -4,6 +4,32 @@ All notable changes to dispatcharr-mcp are documented here.
 
 ---
 
+## [2.12.0] - 2026-12-22
+
+Tracks Dispatcharr 0.35.0. `swagger_new.yaml` refreshed from `/api/schema/`; the 0.34 baseline rotated to `swagger_old.yaml`. The 0.35 API adds one endpoint (channel group reorder), two channel filters and one programme filter, and removes nothing. Checked against a live 0.35.0 server.
+
+### Added
+
+- `reorder_channel_groups` (`POST /api/channels/groups/reorder/`, admin only) — saves the channel group order that Xtream Codes clients list live categories in. It replaces the whole order: groups left out lose their position, and an empty list clears every position. The API answers 204, so the tool returns `{"status": "ok", "ranked": <n>}`; unknown or repeated ids are rejected whole.
+- `list_channel_groups` takes `sort_by`: `name` (default, as before) or `rank`, the XC category order (saved `sort_order` first, then lowest visible `min_channel_number`, then name). Both fields are new on channel groups in 0.35.
+- `list_channels` takes `channel_group_id` (list of group ids), `auto_created` (true for M3U auto-sync channels, false for hand-made ones) and `ordering`, which includes 0.35's `group_order` sort. Before 0.35 the API ignored `auto_created` and returned every channel.
+- `list_epg_programs` takes `epg_data_id`, which returns only one guide entry's programmes.
+
+### Changed
+
+- `list_epg_programs` documents that the endpoint is not paginated: `page` and `page_size` have no effect, and the unfiltered call returns every programme in the guide (14,493 rows, about 6 MB, on the install this was checked on). The docstring tells the model to pass `epg_data_id`, or use `search_epg_programs`, which pages. The two parameters are kept so existing callers do not break.
+- `list_channels` documents that `channel_group` takes comma-separated exact group names, and that both group filters match a channel's override group.
+- `update_setting` lists the 0.35 keys: `stream_settings.hdhr_tuner_count` (0 = Auto, 1–99); `proxy_settings.advanced_stream_analysis` (default true), `init_min_buffer_seconds` (default 2) and `init_buffer_max_wait_seconds` (default 3); and the new default of 6 for `new_client_behind_seconds` and `channel_client_wait_period`.
+- `create_useragent` documents the `{rand}` token (16 random hex characters per upstream live connection).
+- `get_env_settings` documents 0.35's `safe_mode` and `safe_mode_effects`.
+
+### Notes
+
+- `POST /api/channels/channels/by-uuids/` no longer advertises list filters it never applied. `get_channels_by_uuids` sent none, so nothing changes.
+- 0.35 hides credential fields of M3U accounts, EPG sources and plugin settings from non-admin users. The MCP's API key must belong to an admin for those tools to return the full objects.
+
+---
+
 ## [2.11.0] - 2026-11-17
 
 Tracks Dispatcharr 0.34.0. `swagger_new.yaml` refreshed from `/api/schema/`; the 0.33 baseline rotated to `swagger_old.yaml`. The 0.34 API adds plugin endpoints and removes nothing. Checking the plugin views against the source turned up four plugin tools that sent bodies the API rejects; three of them never worked on any version this MCP has tracked.
